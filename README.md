@@ -1,20 +1,35 @@
 # University Examination and Lecture Hall Timetabling System
 
-**Stage 1: data foundation + Stage 2: Streamlit data-management interface + Stage 3: assignment scheduling data.**
+**Full pipeline: data foundation + Streamlit data-management interface + assignment scheduling data + CSP timetable generation.**
+
 The project contains the SQLite database (SQLAlchemy models + Alembic
-migrations), a deterministic synthetic dataset, query/service functions, the
-Streamlit pages that operate on them, and tests.
+migrations), a deterministic synthetic dataset, query/service functions, a
+constraint-satisfaction timetable solver, the Streamlit pages that generate and
+inspect timetables, and tests.
 
-Stage 3 adds invigilators, explicit invigilator availability, examination
-assignments, faculty/department records, and hall/course power availability.
-It records and validates that data only; no timetable-generation solver exists.
+Implemented timetable-generation pipeline:
 
-Not implemented yet (on purpose):
+- an immutable CSP snapshot loaded from the database (`timetabling/csp/representation.py`);
+- initial domains filtered by hall capacity, effective power, and invigilator
+  availability (`timetabling/csp/domains.py`);
+- hard-constraint checking for student conflicts, middle-digit-1 same-day
+  restrictions, hall double-booking, capacity, power, and invigilator coverage
+  (`timetabling/csp/constraints.py`);
+- chronological backtracking with Minimum Remaining Values (MRV) and Forward
+  Checking (`timetabling/csp/search.py`);
+- soft-constraint scoring for student breaks, department clustering, and daily
+  distribution, plus bounded best-so-far optimisation
+  (`timetabling/csp/soft_constraints.py`, `timetabling/csp/optimization.py`);
+- automatic generation, persistence, and invigilator assignment
+  (`timetabling/services/timetable_runs.py`);
+- a Streamlit **Timetables** page for generating and viewing saved runs.
 
-- the CSP solver (constraint model, heuristics, backtracking, MRV, forward
-  checking, domain generation, automatic timetable generation)
-- a manual examination-invigilator assignment page (assignment is available
-  through `services/invigilators.py` only).
+Not implemented yet:
+
+- a manual examination-invigilator assignment page (automatic assignment is part
+  of timetable generation; manual assignment is available through
+  `services/invigilators.py` only);
+- timetable editing, timetable run deletion from the UI, and timetable export.
 
 ## Technology
 
@@ -40,6 +55,14 @@ csp/
 │   ├── domain.py                 # Pure rules: course code parsing, error types
 │   ├── seed.py                   # Deterministic synthetic data generation
 │   ├── report.py                 # Text tables printed by the scripts
+│   ├── csp/                      # Solver-independent CSP model + search/optimisation
+│   │   ├── __init__.py
+│   │   ├── representation.py     # Immutable SchedulingProblem snapshot + loader
+│   │   ├── domains.py            # Capacity, power and invigilator-presence domain filters
+│   │   ├── constraints.py        # Hard-constraint checks and violation codes
+│   │   ├── search.py             # Backtracking + MRV + Forward Checking
+│   │   ├── soft_constraints.py   # Break, department and daily penalties
+│   │   └── optimization.py       # Bounded best-so-far optimisation
 │   ├── services/                 # Queries and safe mutations (never commit)
 │   │   ├── __init__.py
 │   │   ├── statistics.py         # Live counts, per-course enrolment, schedulable courses
@@ -50,13 +73,13 @@ csp/
 │   │   ├── invigilators.py       # invigilators, explicit availability, exam assignments
 │   │   ├── power.py              # hall power defaults / period overrides / effective status
 │   │   ├── exam_calendar.py      # days + periods: create / add / update times / delete
-│   │   └── timetable_runs.py     # create run / record one schedule row
+│   │   └── timetable_runs.py     # generate, persist, list runs and schedules
 │   └── ui/                       # Streamlit layer (no SQL, no business rules)
 │       ├── db.py                 # cached engine + short-lived session per action
 │       ├── common.py             # flash messages, error translation, delete confirm
 │       └── pages/                # dashboard, students, courses, registrations, halls,
 │                                 # calendar, invigilators, invigilator_availability,
-│                                 # power_availability
+│                                 # power_availability, timetables
 ├── streamlit_app.py              # Streamlit entry point (sidebar navigation)
 ├── migrations/                   # Alembic environment and versions
 │   ├── env.py
@@ -78,6 +101,11 @@ csp/
 │   ├── test_history_protection.py# requirement 17
 │   ├── test_ui_service_support.py# search/update/unenroll/update-period services for the UI
 │   ├── test_scheduling_data.py   # faculties/departments, invigilators, availability, power
+│   ├── test_csp_foundation.py    # loader, variables, domains and hard constraints
+│   ├── test_csp_search.py        # backtracking, MRV and Forward Checking
+│   ├── test_csp_soft_constraints.py # break, department and daily penalties
+│   ├── test_csp_optimization.py  # bounded optimisation and hard-validity preservation
+│   ├── test_timetable_persistence.py # saving solutions and assigning invigilators
 │   ├── test_streamlit_app.py     # AppTest smoke tests for every Streamlit page
 │   └── test_migrations.py        # Alembic migration == models, seeded 0001 -> head upgrade
 ├── alembic.ini
@@ -161,7 +189,7 @@ streamlit run streamlit_app.py
 Open the URL Streamlit prints (normally `http://localhost:8501`). The sidebar
 navigates between Dashboard, Students, Courses, Course Registrations,
 Examination Halls, Examination Calendar, Invigilators, Invigilator
-Availability and Power Availability.
+Availability, Power Availability and Timetables.
 
 ### 7. Run the tests
 
@@ -410,13 +438,13 @@ per hall and period. Effective power = override row if present, otherwise
    connection. Deterministic constraint names (`NAMING_CONVENTION` in `db.py`)
    are what batch migrations rely on.
 
-5a. **Scheduling data rules (Stage 3).**
+5a. **Scheduling data rules.**
    - Invigilator availability is explicit: a row in
      `invigilator_availability` means available; absence means unavailable.
      The assignment service rejects unavailable invigilators, duplicate
      assignments and simultaneous supervision of two exams in the same period
      of the same timetable run. These are application rules plus database
-     constraints; they are not a solver.
+     constraints, and the CSP solver and persistence services use the same rules.
    - Power status has four values (`reliable`, `unreliable`, `backup`, `none`).
      Halls default to `unreliable`; a period override row replaces that default
      for one period. Courses declare `none`, `any_power` or `reliable_power`.
@@ -508,8 +536,9 @@ with session_scope(factory) as session:
     students.create_student(session, "STU9001")   # count becomes 101
 ```
 
-- `schedulable_courses` returns only courses with at least one registered
-  student — the list the future CSP engine must receive.
+- `schedulable_courses` returns courses with at least one registered student;
+  the CSP loader (`load_scheduling_problem`) builds its variables using the
+  same rule.
 - Empty courses stay in `courses` until an administrator deletes them; they
   are excluded, never auto-deleted.
 - Adding a day calls `create_exam_day`, which inserts the day and its
@@ -533,27 +562,173 @@ the same `timetabling.services` functions the scripts and tests use.
 | Invigilators | Search by staff ID/name, add, edit, delete with confirmation; shows availability and saved-assignment counts; assigned invigilators are history-protected |
 | Invigilator Availability | Pick an invigilator, view all periods, set explicit available periods one examination day at a time (checked = available, unchecked = unavailable) |
 | Power Availability | Pick a hall, change its default power status, view effective power for every period, set or clear one period's override |
+| Timetables | Enter a run name, choose Backtracking Search or Optimised Search (with an extra-node budget), generate and save a timetable, view search statistics and soft-constraint scores, and inspect saved runs with dates, periods, times, courses, halls and assigned invigilators |
 
 Transactions: each page action opens one short-lived session through
 `timetabling.ui.db.session_scope` (commit on success, rollback on error). The
 engine is cached once per Streamlit process with `st.cache_resource`, so every
 rerun reads fresh figures from the database rather than a stored total.
 
-## What the database gives the future CSP stage
+## CSP solver and timetable generation
 
-No solver code is written yet, but the information it needs is queryable:
+The solver lives in `timetabling/csp/` and is detached from the database once
+the data has been loaded. `timetabling/csp/representation.py` reads the tables
+into an immutable, deterministically ordered `SchedulingProblem`:
 
-| Future rule | Data available now |
-|-------------|--------------------|
-| Student's courses | `student_courses` (+ `courses.middle_digit`) |
-| Two middle-digit-1 courses on one day | `middle_digit` column; "same day" via `exam_periods.exam_day_id` |
-| Hall capacity vs demand | `halls.capacity` vs `statistics.enrollment_count_for_course` |
-| One course per run | UNIQUE (`timetable_run_id`, `course_id`) |
-| One exam per hall per period | UNIQUE (`timetable_run_id`, `hall_id`, `exam_period_id`) |
-| Which courses to schedule | `statistics.schedulable_courses` (excludes empty courses) |
-| Invigilator must be available for the exam period | `invigilator_availability` row required by `assign_invigilator` |
-| Invigilator cannot supervise two exams at once in a run | UNIQUE (`timetable_run_id`, `invigilator_id`, `exam_period_id`) |
+- **Variables:** courses with at least one registration (empty courses are
+  excluded, matching `statistics.schedulable_courses`).
+- **Values:** `(period_id, hall_id)` pairs.
+- **Assignment:** exactly one value for every schedulable course.
+- **Calendar validation:** periods on the same day must not overlap; the loader
+  raises `SchedulingDataError` if they do.
+- **Effective power:** `SchedulingProblem.effective_power()` uses a
+  `hall_power_availability` override if present, otherwise the hall's
+  `default_power_status`.
+
+### Initial domains
+
+`timetabling/csp/domains.py` builds each course's initial domain by keeping
+only `(period, hall)` pairs that satisfy three unary rules:
+
+1. The period has at least one available invigilator.
+2. The hall capacity is at least the course enrollment.
+3. The hall's effective power status meets the course requirement.
+
+Power compatibility is defined by `_POWER_ACCEPTANCE`:
+
+| Course requirement | Accepted effective statuses |
+|--------------------|-----------------------------|
+| `none` | `reliable`, `unreliable`, `backup`, `none` |
+| `any_power` | `reliable`, `backup`, `unreliable` (not `none`) |
+| `reliable_power` | `reliable`, `backup` |
+
+### Hard constraints
+
+`timetabling/csp/constraints.py` provides both incremental candidate checking
+(`check_candidate`) and complete-assignment checking
+(`check_complete_assignment`). Structured `Violation` records carry one of
+these codes:
+
+| Rule | Hard-constraint code |
+|------|----------------------|
+| Period must exist | `invalid_period` |
+| Hall must exist | `invalid_hall` |
+| Hall must fit enrollment | `hall_capacity` |
+| Effective power must satisfy requirement | `power_requirement` |
+| Shared student cannot have overlapping examinations | `student_time_conflict` |
+| Shared student cannot take two middle-digit-1 courses on the same day | `middle_digit_same_day` |
+| Hall cannot host overlapping examinations | `hall_double_booking` |
+| Examinations in a period cannot exceed available invigilators | `invigilator_shortage` |
+| Every schedulable course must be assigned | `unassigned_course` |
+| Assignment contains no non-schedulable course | `unknown_course` |
+
+The CSP enforces invigilator **count** per period. The specific invigilator
+identities are assigned later during persistence.
+
+### Backtracking with MRV and Forward Checking
+
+`timetabling/csp/search.py` implements chronological depth-first backtracking:
+
+- **MRV (Minimum Remaining Values):** at each node, select the unassigned course
+  with the smallest current working domain; ties go to the alphabetically
+  earliest course code.
+- **Forward Checking:** after tentatively assigning a course, prune every
+  remaining unassigned course's working domain using `check_candidate`. If any
+  domain becomes empty, the branch fails immediately.
+- **Trail restoration:** removed domain values and the tentative assignment are
+  restored when a branch fails.
+- **Final check:** a complete assignment is checked again with
+  `check_complete_assignment` before success is returned.
+- **Counters:** `nodes_visited` counts non-leaf recursive calls;
+  `backtracks` counts failed value attempts, including attempts rejected
+  immediately by Forward Checking.
+
+`backtracking_search()` returns the first hard-valid timetable. It does not
+score or optimise soft constraints.
+
+### Soft constraints and bounded optimisation
+
+`timetabling/csp/soft_constraints.py` scores complete assignments; soft rules
+never make a timetable legal or illegal. All penalties are lower-is-better:
+
+- **Student break penalty:** for each student's consecutive same-day
+  examinations, add `max(0, 60 - gap_minutes)`, where the gap runs from the
+  previous examination's end to the next one's start.
+- **Department penalty:** for each `(department, day)`, add
+  `count * (count - 1) // 2` (the number of same-department course pairs placed
+  on that day).
+- **Daily penalty:** for each examination day, add `count * count`, encouraging
+  an even spread of examinations across days.
+- **Total:** `1.0 * (break + department + daily)`; weights are currently fixed
+  and equal.
+
+`timetabling/csp/optimization.py` implements bounded best-so-far optimisation
+with the same variable ordering, domain order, Forward Checking and hard checks
+as backtracking:
+
+- The first hard-valid solution is found without consuming budget.
+- After that, each additional recursive search call consumes one unit of
+  `max_extra_nodes` (default `10_000`).
+- Only a strictly lower soft total replaces the current best; equal scores keep
+  the earlier solution.
+- When the budget runs out, search stops and returns the best assignment found
+  so far with `optimization_limit_reached = True`. This is a valid timetable,
+  but it is **not guaranteed to be globally optimal**.
+- A zero budget returns the first hard-valid solution without exploring
+  alternatives.
+
+### Saving a timetable
+
+`timetabling/services/timetable_runs.py` orchestrates generation and
+persistence:
+
+- **`generate_timetable(session, run_name, optimise=False, max_extra_nodes=10_000)`**
+  loads the scheduling problem once, runs either `backtracking_search` or
+  `optimize_timetable`, and returns `GenerationOutcome(result, run)`.
+  Failed solver results create no run and save nothing.
+- **`persist_timetable_solution(...)`** verifies the result is successful and
+  covers exactly the scheduling problem's courses. Inside a savepoint
+  (`session.begin_nested()`), it creates a `pending` run, writes `ExamSchedule`
+  rows in course-code order, and assigns one invigilator per examination:
+  the first available invigilator ordered by `staff_id` who has not already
+  been used in that period of the run. If any assignment fails, the savepoint
+  rolls back, leaving no partial run, schedules, or assignments. The run is
+  marked `successful` only after every schedule and assignment is saved.
+- Services never commit. The Streamlit page calls generation inside
+  `session_scope()`, which commits on success, rolls back on error, and closes
+  the session.
+- **`list_run_schedules(session, run_id)`** returns `RunSchedule` rows ordered
+  by examination date, period number, course code and hall name, with assigned
+  invigilators ordered by staff ID.
+
+### Current limitations
+
+- The optimiser is bounded and may stop at a best-so-far solution when the
+  budget is reached; it does not prove global optimality in that case.
+- Backtracking has exponential worst-case time and no timeout.
+- Forward Checking is one-pass pruning, not full arc consistency.
+- Soft-constraint weights are fixed equal weights mixing different units
+  (minutes, pairs, squared counts).
+- Generated timetables receive one invigilator per examination using
+  deterministic first-fit; there is no workload-fairness objective.
+- Solver failure is not persisted as a `failed` run: `TimetableStatus.FAILED`
+  exists in the schema, but generation currently creates runs only on success.
+- There is no UI for manual invigilator assignment, timetable editing, run
+  deletion, or export.
+
+### Where each rule is implemented
+
+| Concern | Implementation |
+|---------|----------------|
+| Student's courses and shared-student intersections | `student_courses` loaded into `CourseVariable.student_ids` |
+| Two middle-digit-1 courses on one day | `CourseVariable.middle_digit` + `MIDDLE_DIGIT_SAME_DAY` in `constraints.py` |
+| Hall capacity vs demand | `halls.capacity` vs `CourseVariable.enrollment`; `HALL_CAPACITY` |
+| One course per run | UNIQUE (`timetable_run_id`, `course_id`) on `exam_schedules` |
+| One exam per hall per period | UNIQUE (`timetable_run_id`, `hall_id`, `exam_period_id`) on `exam_schedules` |
+| Which courses to schedule | `load_scheduling_problem` / `statistics.schedulable_courses` exclude empty courses |
+| Invigilator must be available for the exam period | `invigilator_availability` row required by domain filtering and `assign_invigilator` |
+| Invigilator cannot supervise two exams at once in a run | UNIQUE (`timetable_run_id`, `invigilator_id`, `exam_period_id`) + `assign_invigilator` |
 | Multiple invigilators per examination | `exam_invigilators` rows, unique per (`exam_schedule_id`, `invigilator_id`) |
-| Hall power usable in a period | `services/power.py: effective_power_status` (override else hall default) |
+| Hall power usable in a period | `services/power.py: effective_power_status` (override else hall default) and `SchedulingProblem.effective_power` |
 | Course needs power | `courses.power_requirement` (`none` / `any_power` / `reliable_power`) |
-| Department spread / faculty rules | `courses.department_id` → `departments.faculty_id`; never inferred from code |
+| Department spread | `courses.department_id` → `departments.faculty_id`; `courses.department_id` is explicit, never inferred from code |
